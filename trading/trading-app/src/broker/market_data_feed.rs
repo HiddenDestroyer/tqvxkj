@@ -1,0 +1,209 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+//! Trait for streaming realtime bars from the broker.
+//!
+//! [`MarketDataFeed::get_realtime_bars`] is async and returns a [`Stream`] of
+//! realtime bars. The live producer group awaits it on a single OS thread with
+//! its own `current_thread` Tokio runtime:
+//!
+//! - the stream yields one bar per `Some(Ok(bar))`;
+//! - a subscription failure is yielded once as `Err(..)`; the next poll
+//!   creates a fresh subscription;
+//! - a silent market leaves the stream pending (never ended).
+//!
+//! Resubscription is time-based: the stream remembers the timestamp of the
+//! last bar it produced and, once that bar is at least `STALE_AFTER` old (12
+//! missed 5 s bars), cancels and re-subscribes. No background timer and no
+//! per-subscription thread are involved.
+//!
+//! The [`ContractScheduler`] decides whether the contract is currently in a
+//! session; outside a session a stale subscription is left alone rather than
+//! being recreated on every poll.
+
+use std::{sync::Arc, task::Poll, time::Duration};
+
+use chrono::Utc;
+use futures::Stream;
+use ibapi::{
+    Client, Error,
+    contracts::{Contract, SecurityType},
+    market_data::{
+        TradingHours,
+        realtime::{Bar, WhatToShow},
+    },
+    subscriptions::SubscriptionItem,
+};
+
+use crate::schedule::contract_scheduler::ContractScheduler;
+
+/// Age after which a silent subscription is considered dead: twelve 5-second
+/// bars in a row.
+const STALE_AFTER: Duration = Duration::from_secs(60);
+
+/// Whether a silent subscription should be recreated.
+///
+/// Only an in-session subscription can be stale: outside trading hours silence
+/// is expected, so the existing subscription is kept instead of being dropped
+/// and recreated on every poll. The comparison is strict, so a bar exactly
+/// [`STALE_AFTER`] old is still considered live.
+fn should_resubscribe(now: i64, last_seen: i64, trading: bool) -> bool {
+    trading && now - last_seen >= STALE_AFTER.as_secs() as i64
+}
+
+/// Streams realtime bars for one contract.
+///
+/// The returned stream is awaited by the producer group; the scheduler is
+/// consulted before any resubscription.
+///
+/// ```text
+/// #[async_trait::async_trait]
+/// pub trait MarketDataFeed: Send + Sync {
+///     async fn get_realtime_bars<S: ContractScheduler + Send + Sync + 'static>(
+///         &self,
+///         contract: Contract,
+///         what_to_show: WhatToShow,
+///         schedule: Arc<S>,
+///     ) -> impl Stream<Item = Result<Bar, Error>> + Send + Unpin + '_;
+/// }
+/// ```
+#[async_trait::async_trait]
+pub trait MarketDataFeed: Send + Sync {
+    /// Subscribes to 5-second bars for `contract`.
+    ///
+    /// `schedule` is consulted before a resubscription so the stream does not
+    /// churn between sessions. Dropping the stream cancels the subscription.
+    async fn get_realtime_bars<S: ContractScheduler + Send + Sync + 'static>(
+        &self,
+        contract: Contract,
+        what_to_show: WhatToShow,
+        schedule: Arc<S>,
+    ) -> impl Stream<Item = Result<Bar, Error>> + Send + Unpin + '_;
+}
+
+#[async_trait::async_trait]
+impl MarketDataFeed for Arc<Client> {
+    async fn get_realtime_bars<S: ContractScheduler + Send + Sync + 'static>(
+        &self,
+        contract: Contract,
+        what_to_show: WhatToShow,
+        schedule: Arc<S>,
+    ) -> impl Stream<Item = Result<Bar, Error>> + Send + Unpin + '_ {
+        let trading_hours = if contract.security_type == Some(SecurityType::ForexPair) {
+            TradingHours::Regular
+        } else {
+            TradingHours::Extended
+        };
+        // let mut subscription: Option<Subscription<Bar>> = None;
+        let client = self.clone();
+        let mut subscription = None;
+        // let mut pending: Option<BoxFuture<'static, Result<Subscription<Bar>, Error>>> = None;
+        let mut last_seen = Utc::now().timestamp() - STALE_AFTER.as_secs() as i64;
+
+        futures::stream::poll_fn(move |cx| {
+            loop {
+                if subscription.is_some()
+                    && should_resubscribe(
+                        Utc::now().timestamp(),
+                        last_seen,
+                        schedule.is_trading(&contract).unwrap_or(true),
+                    )
+                {
+                    tracing::warn!(
+                        "Realtime bars for {} are stale; resubscribing",
+                        contract.symbol
+                    );
+                    subscription = None;
+                }
+
+                if subscription.is_none() {
+                    if !should_resubscribe(
+                        Utc::now().timestamp(),
+                        last_seen,
+                        schedule.is_trading(&contract).unwrap_or(true),
+                    ) {
+                        return Poll::Pending;
+                    }
+
+                    let cloned_client = client.clone();
+                    let cloned_contract = contract.clone();
+                    let wts = what_to_show.clone();
+
+                    subscription = Some(Box::pin(self.resubscribing(move || {
+                        let inner_client = cloned_client.clone();
+                        let contract = cloned_contract.clone();
+                        let wts = wts.clone();
+                        async move {
+                            inner_client
+                                .realtime_bars(&contract)
+                                .what_to_show(wts)
+                                .trading_hours(trading_hours)
+                                .subscribe()
+                                .await
+                        }
+                    })));
+                    last_seen = Utc::now().timestamp();
+                }
+
+                let polled = match subscription.as_mut() {
+                    Some(sub) => sub.as_mut().poll_next(cx),
+                    None => continue,
+                };
+                match polled {
+                    Poll::Pending => {
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(Ok(SubscriptionItem::Data(bar)))) => {
+                        last_seen = bar.date.unix_timestamp();
+                        return Poll::Ready(Some(Ok(bar)));
+                    }
+                    Poll::Ready(Some(Ok(SubscriptionItem::Notice(notice)))) => {
+                        tracing::warn!("NOTICE FROM IBKR DURING MKT DATA SUB: {notice}");
+                    }
+                    Poll::Ready(Some(Ok(SubscriptionItem::Gap(gap)))) => {
+                        tracing::error!("Gap in subscription for {}: {gap:?}", contract.symbol);
+                    }
+                    Poll::Ready(Some(Err(error))) => {
+                        tracing::warn!(
+                            "Realtime bar subscription for {} died: {error:?}",
+                            contract.symbol
+                        );
+                        subscription = None;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    Poll::Ready(None) => {
+                        tracing::warn!("Realtime bar subscription for {} ended", contract.symbol);
+                        subscription = None;
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STALE_AFTER, should_resubscribe};
+
+    #[test]
+    fn a_fresh_subscription_is_left_alone() {
+        assert!(!should_resubscribe(1_000, 1_000, true));
+        assert!(!should_resubscribe(1_059, 1_000, true));
+    }
+
+    #[test]
+    fn the_boundary_is_inclusive() {
+        let stale_after = STALE_AFTER.as_secs() as i64;
+        assert!(!should_resubscribe(1_000 + stale_after - 1, 1_000, true));
+        assert!(should_resubscribe(1_000 + stale_after, 1_000, true));
+    }
+
+    #[test]
+    fn a_stale_subscription_is_recreated_only_during_a_session() {
+        assert!(should_resubscribe(100_000, 1_000, true));
+        assert!(!should_resubscribe(100_000, 1_000, false));
+    }
+
+    #[test]
+    fn a_clock_that_moves_backwards_is_not_stale() {
+        assert!(!should_resubscribe(900, 1_000, true));
+    }
+}

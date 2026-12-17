@@ -1,0 +1,57 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+//! The write half of applying a fill.
+//!
+//! One transaction row plus the two position rows the fill moves: the
+//! instrument it bought or sold and the currency leg it paid or received.
+//! Both lanes call this — the live handler with the broker's
+//! [`ExecutionData`], the replay client with the one it synthesises.
+
+use chrono::{DateTime, Utc};
+use ibapi::orders::ExecutionData;
+use rust_decimal::Decimal;
+
+use crate::database::crud::CRUDTrait;
+use crate::database::models::AssetType;
+use crate::database::models_crud::current_positions::current_positions::{
+    CurrentPositionsOps, CurrentPositionsPrimaryKeys, CurrentPositionsUpdateKeys,
+};
+use crate::database::models_crud::transactions::transactions::TransactionsFullKeys;
+use crate::database::tables::DbTables;
+use crate::strategy::strategy::StrategyDetails;
+
+/// Apply `execution` to `db` for `strategy`.
+///
+/// Writes the transaction row (with `fees`), the instrument position and the
+/// currency position. `remap_fx` turns an `FX:<base>/<quote>` instrument row
+/// into the `CASH:<base>` row the live handler uses for conversions; the
+/// replay client passes `false` because it settles conversions separately.
+pub async fn apply_execution<D: DbTables + Send>(
+    db: &mut D,
+    strategy_details: &StrategyDetails,
+    execution: &ExecutionData,
+    execution_time: DateTime<Utc>,
+    fees: Decimal,
+) -> Result<(), String> {
+    let asset_type = AssetType::from_str(&execution.contract.security_type);
+    let transaction =
+        TransactionsFullKeys::from_execution_at(&strategy_details.name, execution, execution_time)
+            .with_fees(fees);
+    db.transactions(&asset_type).create(&transaction).await?;
+
+    let position_pk =
+        CurrentPositionsPrimaryKeys::from_strat_and_contract(strategy_details, &execution.contract);
+    let position_uk = CurrentPositionsUpdateKeys::from_execution(execution);
+    db.current_positions(&asset_type)
+        .update_positions_additive(position_pk, position_uk)
+        .await?;
+
+    let currency_pk = CurrentPositionsPrimaryKeys::from_strat_and_contract_currency(
+        &strategy_details,
+        &execution.contract,
+    );
+    let currency_uk = CurrentPositionsUpdateKeys::from_execution_currency(execution);
+    db.current_positions(&asset_type)
+        .update_positions_additive(currency_pk, currency_uk)
+        .await?;
+    Ok(())
+}

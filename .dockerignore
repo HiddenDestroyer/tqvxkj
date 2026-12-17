@@ -1,0 +1,17 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Context hygiene for repo-root builds (trading, optimizer, ib-gateway images).
+# Keep the gateway installer + IBC assets; drop the unused TWS installer.
+.git
+.gitmodules
+.gitignore
+.opencode
+**/.env
+**/secrets
+**/target
+target
+**/.venv
+**/node_modules
+**/__pycache__
+stratlab
+data
+infra/ib-gateway/tws-stable-standalone-linux-x64.sh

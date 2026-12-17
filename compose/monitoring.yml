@@ -1,0 +1,140 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Monitoring stack: Prometheus, Alertmanager, Grafana, and the autoheal
+# sidecar. Runtime only; there is nothing to build here.
+#
+# Start the trading stack first: Prometheus scrapes trading-bot:6772 on the
+# shared "autotrader" network.
+#
+#   docker compose --env-file .env -f compose/monitoring.yml up -d
+#
+# Alertmanager uses the example config unless you set ALERTMANAGER_CONFIG to a
+# real (gitignored) infra/alertmanager/alertmanager.yml. That file is a
+# template: every __ALERT_TOKEN__ is replaced with $ALERT_TOKEN (default
+# "dev") at container start, because Alertmanager cannot read env vars.
+#
+# The whole stack is pinned to MONITORING_CPUSET, never the cores trading-bot
+# runs on. Defaults assume a four-vCPU VM (db+monitoring on 0, trading on 1-3);
+# on a six-vCPU VM set DB_CPUSET=0 TRADING_CPUSET=1-4 MONITORING_CPUSET=5.
+name: autotrader-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    restart: always
+    # CPU reservation, from MONITORING_CPUSET (default 0). Prometheus
+    # compaction and Grafana queries must never steal a trading core, so this
+    # must be a core outside TRADING_CPUSET.
+    cpuset: "${MONITORING_CPUSET:-0}"
+    volumes:
+      - ../infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../infra/prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    restart: always
+    cpuset: "${MONITORING_CPUSET:-0}"
+    ports:
+      - 9093:9093
+    volumes:
+      # Mounted as a template, not as the live config.
+      - ${ALERTMANAGER_CONFIG:-../infra/alertmanager/alertmanager.example.yml}:/etc/alertmanager/alertmanager.tmpl.yml:ro
+      - alertmanager-data:/alertmanager
+    # Alertmanager cannot expand environment variables, so render the template
+    # once at start. The rendered copy goes to /tmp: the container runs as
+    # "nobody" and the config volume is not guaranteed writable.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        sed "s|__ALERT_TOKEN__|${ALERT_TOKEN:-dev}|g" \
+          /etc/alertmanager/alertmanager.tmpl.yml > /tmp/alertmanager.yml
+        exec /bin/alertmanager \
+          --config.file=/tmp/alertmanager.yml \
+          --storage.path=/alertmanager
+    depends_on:
+      prometheus:
+        condition: service_started
+
+  alert:
+    image: rusty_trader/alert:${IMAGE_TAG:-latest}
+    restart: always
+    cpuset: "${MONITORING_CPUSET:-0}"
+    volumes:
+      - alert-data:/data
+      # /restart is a Docker API write; see commands/restart for the guards.
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TG_BOT_TOKEN=${TG_BOT_TOKEN}
+      - TG_CHAT_ID=${TG_CHAT_ID}
+      - ALERT_TOKEN=${ALERT_TOKEN:-dev}
+      - PROM_URL=http://prometheus:9090
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PW}@db:5432/${DB_DB}
+      - TRADING_CONTAINER=${TRADING_CONTAINER:-autotrader-trading-trading-bot-1}
+      - TRADING_API_URL=${TRADING_API_URL:-http://trading-bot:8000}
+      - RUST_LOG=${ALERT_LOG:-info}
+    depends_on:
+      prometheus:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: always
+    cpuset: "${MONITORING_CPUSET:-0}"
+    ports:
+      - 3001:3000
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ../infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      - GF_SECURITY_ALLOW_EMBEDDING=true
+      - GF_SECURITY_COOKIE_SAMESITE=none
+      - GF_SERVER_CSP_CONTENT_SECURITY_POLICY=frame-ancestors 'self' http://localhost:1420 tauri://localhost
+    depends_on:
+      prometheus:
+        condition: service_started
+
+  autoheal:
+    image: willfarrell/autoheal:latest
+    restart: always
+    cpuset: "${MONITORING_CPUSET:-0}"
+    network_mode: none
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=all
+      - AUTOHEAL_INTERVAL=300
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=20
+      - TZ=Asia/Singapore
+    deploy:
+      replicas: 1
+
+volumes:
+  alert-data:
+    name: autotrader_alert-data
+    driver: local
+
+  alertmanager-data:
+    name: autotrader_alertmanager-data
+    driver: local
+  grafana-data:
+    name: autotrader_grafana-data
+    driver: local
+  prometheus-data:
+    name: autotrader_prometheus-data
+    driver: local
+
+networks:
+  default:
+    name: autotrader
+    external: true

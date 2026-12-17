@@ -1,0 +1,116 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                        SELECT \n                            order_perm_id as \"order_perm_id!\",\n                            order_id as \"order_id!\",\n                            strategy as \"strategy!\",\n                            stock as \"stock!\",\n                            primary_exchange as \"primary_exchange!\",\n                            currency as \"currency!\",\n                            expiry as \"expiry!\",\n                            strike as \"strike!\",\n                            multiplier as \"multiplier!\",\n                            option_type AS \"option_type!:OptionType\",\n                            time as \"time!\",\n                            quantity as \"quantity!\",\n                            parent_order_id as \"parent_order_id!\",\n                            executions as \"executions!\",\n                            filled as \"filled!\"\n                        FROM trading.open_option_orders\n                        WHERE strategy = $1;\n                        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "order_perm_id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "order_id!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "strategy!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 3,
+        "name": "stock!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 4,
+        "name": "primary_exchange!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 5,
+        "name": "currency!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 6,
+        "name": "expiry!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 7,
+        "name": "strike!",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 8,
+        "name": "multiplier!",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 9,
+        "name": "option_type!:OptionType",
+        "type_info": {
+          "Custom": {
+            "name": "option_type",
+            "kind": {
+              "Enum": [
+                "C",
+                "P"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "time!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 11,
+        "name": "quantity!",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 12,
+        "name": "parent_order_id!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 13,
+        "name": "executions!",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 14,
+        "name": "filled!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e6d7a350474debe4661c49369bca93b17a0e5aa1c824ce53447b60b07ff97ce3"
+}
